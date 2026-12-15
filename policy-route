@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONFIG="${CONFIG:-/etc/policy-route.conf}"
+if [[ ! -r "$CONFIG" ]]; then
+  echo "policy-route: cannot read config: $CONFIG" >&2
+  exit 1
+fi
+# shellcheck source=/dev/null
+source "$CONFIG"
+
+DOMAINS="${DOMAINS:-}"
+IFACE="${IFACE:-auto}"
+TABLE="${TABLE:-100}"
+PREF_BASE="${PREF_BASE:-1000}"
+LOCK="${LOCK:-/run/policy-route.lock}"
+
+if [[ ! "$TABLE" =~ ^[0-9]+$ || ! "$PREF_BASE" =~ ^[0-9]+$ ]]; then
+  echo "policy-route: TABLE and PREF_BASE must be numeric" >&2
+  exit 1
+fi
+
+exec 9>"$LOCK"
+flock -w 30 9 || exit 0
+
+iface_ready() {
+  local dev="$1" path="/sys/class/net/$1"
+  [[ -d "$path" ]] || return 1
+  if [[ -r "$path/carrier" ]]; then
+    [[ "$(<"$path/carrier")" == "1" ]] || return 1
+  fi
+  if [[ -r "$path/flags" ]]; then
+    local flags
+    flags=$(<"$path/flags")
+    (( flags & 1 )) || return 1
+  fi
+  ip -4 route show default dev "$dev" 2>/dev/null | grep -q .
+}
+
+# Auto mode: any connected physical Ethernet NIC (ignores Wi-Fi, lo, Tailscale, bridges).
+detect_secondary() {
+  local path dev
+  for path in /sys/class/net/*; do
+    dev=${path##*/}
+    [[ -d "$path/wireless" ]] && continue
+    [[ -e "$path/device" ]] || continue
+    [[ -r "$path/type" ]] || continue
+    [[ "$(<"$path/type")" == "1" ]] || continue
+    iface_ready "$dev" || continue
+    printf '%s\n' "$dev"
+    return 0
+  done
+  return 1
+}
+
+cleanup() {
+  # Secondary interface unavailable: remove the policy so traffic falls back to main.
+  while ip -4 rule del lookup "$TABLE" 2>/dev/null; do :; done
+  while ip -6 rule del lookup "$TABLE" 2>/dev/null; do :; done
+  while ip -4 route del default table "$TABLE" 2>/dev/null; do :; done
+  while ip -6 route del default table "$TABLE" 2>/dev/null; do :; done
+}
+
+if [[ "$IFACE" == "auto" ]]; then
+  IFACE=$(detect_secondary || true)
+fi
+
+if [[ -z "${IFACE:-}" ]] || ! iface_ready "$IFACE"; then
+  cleanup
+  exit 0
+fi
+
+DOMAIN_RE='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$'
+VALID_DOMAINS=()
+for domain in $DOMAINS; do
+  if [[ "$domain" =~ $DOMAIN_RE ]]; then
+    VALID_DOMAINS+=("$domain")
+  else
+    echo "policy-route: ignoring invalid domain: $domain" >&2
+  fi
+done
+
+if [[ ${#VALID_DOMAINS[@]} -eq 0 ]]; then
+  cleanup
+  exit 0
+fi
+
+GW4=$(ip -4 route show default dev "$IFACE" 2>/dev/null | awk '{print $3; exit}' || true)
+GW6=$(ip -6 neigh show dev "$IFACE" 2>/dev/null | awk '/ router /{print $1; exit}' || true)
+
+mapfile -t IPS4 < <(for d in "${VALID_DOMAINS[@]}"; do timeout 5 getent ahostsv4 "$d" 2>/dev/null | awk '{print $1}'; done | sort -u)
+mapfile -t IPS6 < <(for d in "${VALID_DOMAINS[@]}"; do timeout 5 getent ahostsv6 "$d" 2>/dev/null | awk '{print $1}'; done | sort -u)
+
+# Keep the last working policy if DNS is temporarily unavailable.
+if [[ ${#IPS4[@]} -eq 0 && ${#IPS6[@]} -eq 0 ]]; then
+  exit 0
+fi
+
+ip -4 route replace default via "$GW4" dev "$IFACE" table "$TABLE"
+if [[ -n "${GW6:-}" ]]; then
+  ip -6 route replace default via "$GW6" dev "$IFACE" table "$TABLE"
+else
+  while ip -6 route del default table "$TABLE" 2>/dev/null; do :; done
+fi
+
+# Replace only this policy table's rules so renamed NICs and changed DNS stay in sync.
+while ip -4 rule del lookup "$TABLE" 2>/dev/null; do :; done
+while ip -6 rule del lookup "$TABLE" 2>/dev/null; do :; done
+
+i=0
+for ip in "${IPS4[@]}"; do
+  ip -4 rule add to "$ip/32" lookup "$TABLE" pref $((PREF_BASE + i))
+  i=$((i + 1))
+done
+
+if [[ -n "${GW6:-}" ]]; then
+  i=0
+  for ip in "${IPS6[@]}"; do
+    ip -6 rule add to "$ip/128" lookup "$TABLE" pref $((PREF_BASE + i))
+    i=$((i + 1))
+  done
+fi

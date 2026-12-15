@@ -1,0 +1,10 @@
+# Domains to route through the secondary interface (space-separated).
+DOMAINS="opencode.ai"
+
+# Secondary interface name (eth0, enp3s0, enx...), or "auto" to pick a
+# connected physical Ethernet NIC automatically.
+IFACE="auto"
+
+# Optional overrides:
+# TABLE=100
+# PREF_BASE=1000

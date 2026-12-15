@@ -1,8 +1,0 @@
-[Unit]
-Description=Policy route opencode.ai via wired interface
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/opencode-route

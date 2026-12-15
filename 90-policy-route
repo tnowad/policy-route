@@ -1,0 +1,3 @@
+#!/bin/sh
+# Keep policy routes in sync when network links change.
+/usr/local/bin/policy-route
