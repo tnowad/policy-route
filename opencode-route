@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DOMAIN="opencode.ai"
+TABLE=100
+PREF_BASE=1000
+LOCK="/run/opencode-route.lock"
+
+exec 9>"$LOCK"
+flock -w 30 9 || exit 0
+
+# Any connected physical Ethernet NIC (ignores Wi-Fi, lo, Tailscale, bridges).
+detect_wired() {
+  local path dev carrier flags
+  for path in /sys/class/net/*; do
+    dev=${path##*/}
+    [[ -d "$path/wireless" ]] && continue
+    [[ -e "$path/device" ]] || continue
+    [[ -r "$path/type" ]] || continue
+    [[ "$(<"$path/type")" == "1" ]] || continue
+    [[ -r "$path/carrier" ]] || continue
+    carrier=$(<"$path/carrier") || continue
+    [[ "$carrier" == "1" ]] || continue
+    [[ -r "$path/flags" ]] || continue
+    flags=$(<"$path/flags") || continue
+    (( flags & 1 )) || continue
+    ip -4 route show default dev "$dev" 2>/dev/null | grep -q . || continue
+    printf '%s\n' "$dev"
+    return 0
+  done
+  return 1
+}
+
+cleanup() {
+  # Wired unavailable: remove the policy so traffic falls back to Wi-Fi.
+  while ip -4 rule del lookup "$TABLE" 2>/dev/null; do :; done
+  while ip -6 rule del lookup "$TABLE" 2>/dev/null; do :; done
+  while ip -4 route del default table "$TABLE" 2>/dev/null; do :; done
+  while ip -6 route del default table "$TABLE" 2>/dev/null; do :; done
+}
+
+IFACE=$(detect_wired || true)
+if [[ -z "${IFACE:-}" ]]; then
+  cleanup
+  exit 0
+fi
+
+GW4=$(ip -4 route show default dev "$IFACE" 2>/dev/null | awk '{print $3; exit}' || true)
+GW6=$(ip -6 neigh show dev "$IFACE" 2>/dev/null | awk '/ router /{print $1; exit}' || true)
+
+mapfile -t IPS4 < <(timeout 5 getent ahostsv4 "$DOMAIN" 2>/dev/null | awk '{print $1}' | sort -u)
+mapfile -t IPS6 < <(timeout 5 getent ahostsv6 "$DOMAIN" 2>/dev/null | awk '{print $1}' | sort -u)
+
+# Keep the last working policy if DNS is temporarily unavailable.
+if [[ ${#IPS4[@]} -eq 0 && ${#IPS6[@]} -eq 0 ]]; then
+  exit 0
+fi
+
+ip -4 route replace default via "$GW4" dev "$IFACE" table "$TABLE"
+if [[ -n "${GW6:-}" ]]; then
+  ip -6 route replace default via "$GW6" dev "$IFACE" table "$TABLE"
+else
+  while ip -6 route del default table "$TABLE" 2>/dev/null; do :; done
+fi
+
+# Replace only this policy table's rules so renamed NICs and changed DNS stay in sync.
+while ip -4 rule del lookup "$TABLE" 2>/dev/null; do :; done
+while ip -6 rule del lookup "$TABLE" 2>/dev/null; do :; done
+
+i=0
+for ip in "${IPS4[@]}"; do
+  ip -4 rule add to "$ip/32" lookup "$TABLE" pref $((PREF_BASE + i))
+  i=$((i + 1))
+done
+
+if [[ -n "${GW6:-}" ]]; then
+  i=0
+  for ip in "${IPS6[@]}"; do
+    ip -6 rule add to "$ip/128" lookup "$TABLE" pref $((PREF_BASE + i))
+    i=$((i + 1))
+  done
+fi

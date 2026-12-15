@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh opencode.ai policy route
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=1min
+Unit=opencode-route.service
+
+[Install]
+WantedBy=timers.target

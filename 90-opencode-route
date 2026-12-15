@@ -1,0 +1,3 @@
+#!/bin/sh
+# Keep the opencode.ai policy route in sync when the wired link changes.
+/usr/local/bin/opencode-route
