@@ -16,13 +16,15 @@ sudo install -m 644 opencode-route.service /etc/systemd/system/opencode-route.se
 sudo install -m 644 opencode-route.timer /etc/systemd/system/opencode-route.timer
 sudo install -m 755 90-opencode-route /etc/NetworkManager/dispatcher.d/90-opencode-route
 
-sudo nmcli connection modify "Wired connection 1" ipv4.route-metric 700 ipv6.never-default yes
+# Use your active wired connection name (not hardcoded):
+WIRED_CONN=$(nmcli -t -f NAME,TYPE,DEVICE con show --active | awk -F: '$2=="802-3-ethernet" && $3!="" {print $1; exit}')
+sudo nmcli connection modify "$WIRED_CONN" ipv4.route-metric 700 ipv6.never-default yes
 sudo systemctl daemon-reload
 sudo systemctl enable --now opencode-route.timer
 sudo systemctl start opencode-route.service
 ```
 
-The wired connection keeps its default route metric at 700 so Wi-Fi (metric 600) remains the normal default, while policy rules for `opencode.ai` select the wired interface via table 100.
+`opencode-route` auto-detects any connected physical Ethernet interface (Ethernet name such as `eth0`, `enp3s0`, `enx...` doesn't matter), so no interface name needs editing. The wired connection keeps its default route metric at 700 so Wi-Fi (metric 600) remains the normal default, while policy rules for `opencode.ai` select the wired interface via table 100.
 
 ## Check
 
